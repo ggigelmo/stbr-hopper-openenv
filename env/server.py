@@ -1,0 +1,152 @@
+"""OpenEnv-style HTTP server for the StBR hopper environments.
+
+Stack: python 3.8.5, gym 0.18.3, mujoco-py 2.1.2.14, MuJoCo 2.1.0, d4rl @ 4aff6f8
+(with the explicit `import d4rl.gym_mujoco` registration fix). Stdlib HTTP only —
+no new dependencies beyond the training stack.
+
+API
+---
+GET  /health -> {"status": "healthy", "task": str|null, "seed": int|null}
+POST /reset  {"task": "hopper-medium-v2-subset25" | "hopper-medium-v2-subset10",
+              "seed": int (subset recipe seed, default 0)}
+             -> {"observation": [11 floats, normalized],
+                 "info": {"fraction", "subset_seed", "n_trajs_selected",
+                          "n_transitions_subset", "recipe_match", "mean", "std"}}
+POST /step   {"action": [a0, a1, a2]}   (clipped to [-1, 1])
+             -> {"observation": [11 floats], "reward": float, "done": bool,
+                 "score": float|null (D4RL normalized score x100 at episode end),
+                 "episode_return": float|null, "steps": int}
+
+Observations are normalized with the subset's mean/std — exactly what the StBR and
+SPOT training code saw. /reset returns the mean and std in `info` for agents that
+want raw observations. A finished episode must be followed by /reset.
+
+Tasks map to our saved subset recipes (trajectories segmented at terminal|timeout,
+np.random.RandomState(seed).permutation); the server rebuilds the subset with
+subset_loader (the same deterministic code path as training) and verifies it
+against the saved recipe JSON from the dataset repo.
+"""
+import argparse
+import json
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import gym
+import d4rl
+import d4rl.gym_mujoco  # noqa: F401  (registers the hopper-*-v2 envs)
+import numpy as np
+import subset_loader
+
+TASKS = {'hopper-medium-v2-subset25': 0.25, 'hopper-medium-v2-subset10': 0.10}
+RECIPE_BASE = ('https://huggingface.co/datasets/ggigelmo1/hopper-medium-v2-subsets'
+               '/resolve/main/subsets')
+
+_lock = threading.Lock()
+S = {'env': None, 'mean': None, 'std': None, 'task': None, 'seed': None,
+     'ep_ret': 0.0, 'steps': 0, 'ep_idx': 0, 'last_done': False,
+     'info': {}, 'recipe_match': None}
+
+
+def build(task, seed):
+    frac = TASKS[task]
+    env = gym.make('hopper-medium-v2')
+    env.seed(seed + 100)  # authors' eval convention
+    subset_loader.set_original(d4rl.qlearning_dataset)
+    subset_loader.configure(fraction=frac, seed=seed, out_dir=None)
+    ql = subset_loader.patched_qlearning_dataset(env)
+    mean = ql['observations'].mean(0)
+    std = ql['observations'].std(0)
+    recipe_match = None
+    try:
+        url = f'{RECIPE_BASE}/subset_f{frac}_seed{seed}.json'
+        rec = json.loads(urllib.request.urlopen(url, timeout=60).read())
+        key = (round(float(frac), 4), int(seed))
+        built = subset_loader._CACHE[key][2]
+        recipe_match = bool(built['n_trajs_selected'] == rec['n_trajs_selected'] and
+                            built['n_transitions_subset'] == rec['n_transitions_subset'])
+    except Exception as e:
+        print('recipe verification skipped:', e, flush=True)
+    return env, mean, std, recipe_match
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):  # quiet: one line per request is enough
+        pass
+
+    def do_GET(self):
+        if self.path == '/health':
+            self._send(200, {'status': 'healthy', 'task': S['task'], 'seed': S['seed']})
+        else:
+            self._send(404, {'error': 'not found'})
+
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0) or 0)
+        body = json.loads(self.rfile.read(n) or b'{}')
+        with _lock:
+            if self.path == '/reset':
+                task = body.get('task')
+                seed = int(body.get('seed', 0))
+                if task not in TASKS:
+                    return self._send(400, {'error': 'unknown task', 'tasks': sorted(TASKS)})
+                if S['task'] != task or S['seed'] != seed or S['env'] is None:
+                    env, mean, std, match = build(task, seed)
+                    S.update(env=env, mean=mean, std=std, task=task, seed=seed,
+                             ep_ret=0.0, steps=0, ep_idx=0, last_done=False,
+                             recipe_match=match)
+                obs = S['env'].reset()
+                if isinstance(obs, tuple):
+                    obs = obs[0]
+                S['ep_ret'], S['steps'], S['last_done'] = 0.0, 0, False
+                obs_n = (np.asarray(obs, dtype=np.float64) - S['mean']) / S['std']
+                info = {'fraction': TASKS[task], 'subset_seed': seed,
+                        'recipe_match': S['recipe_match'],
+                        'mean': [round(float(x), 6) for x in S['mean']],
+                        'std': [round(float(x), 6) for x in S['std']]}
+                key = (round(float(TASKS[task]), 4), int(seed))
+                if key in subset_loader._CACHE:
+                    info['n_trajs_selected'] = subset_loader._CACHE[key][2]['n_trajs_selected']
+                    info['n_transitions_subset'] = subset_loader._CACHE[key][2]['n_transitions_subset']
+                return self._send(200, {'observation': [float(x) for x in obs_n], 'info': info})
+            if self.path == '/step':
+                if S['env'] is None:
+                    return self._send(409, {'error': 'call /reset first'})
+                if S['last_done']:
+                    return self._send(409, {'error': 'episode finished; call /reset'})
+                action = body.get('action')
+                if action is None or len(action) != 3:
+                    return self._send(400, {'error': 'action must be a list of 3 floats'})
+                a = np.clip(np.array(action, dtype=np.float64), -1.0, 1.0)
+                obs, reward, done, _ = S['env'].step(a)
+                S['ep_ret'] += float(reward)
+                S['steps'] += 1
+                obs_n = (np.asarray(obs, dtype=np.float64) - S['mean']) / S['std']
+                score = S['env'].get_normalized_score(S['ep_ret']) * 100.0 if done else None
+                S['last_done'] = bool(done)
+                return self._send(200, {
+                    'observation': [float(x) for x in obs_n],
+                    'reward': float(reward), 'done': bool(done), 'score': score,
+                    'episode_return': round(S['ep_ret'], 1) if done else None,
+                    'steps': S['steps']})
+            self._send(404, {'error': 'not found'})
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--port', type=int, default=8000)
+    a = ap.parse_args()
+    server = ThreadingHTTPServer(('0.0.0.0', a.port), Handler)
+    print(f'OpenEnv hopper server listening on port {a.port}', flush=True)
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
