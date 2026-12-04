@@ -58,7 +58,7 @@ RUN /opt/conda/envs/stbr/bin/pip install --no-deps \
     "git+https://github.com/rail-berkeley/d4rl.git@4aff6f8c46f62f9a57f79caa9287efefa45b6688"
 # precompile mujoco-py at build time (catches build issues early)
 RUN /opt/conda/envs/stbr/bin/python -c "import mujoco_py; print('mujoco-py OK', mujoco_py.__version__)"
-CMD ["/bin/bash"]
+CMD ["/opt/conda/envs/stbr/bin/python", "/app/server.py", "--port", "8000"]
 
 WORKDIR /app
 COPY server.py /app/server.py
