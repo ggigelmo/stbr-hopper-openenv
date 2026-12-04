@@ -11,6 +11,10 @@ Usage (from any machine with the Modal token as env vars
     modal run modal_app.py --stage smoke                 # Step 1 gate
     modal run modal_app.py --stage full --seeds 0        # seed-0 wave (4 runs)
     modal run modal_app.py --stage full --seeds 1,2,3,4  # remaining seeds (16 runs)
+    # Table 5 sizes not in the 25%/10% study (100%, 50%, 5%, 1%). StBR below
+    # 10% also passes --beta 0.003; see stbr_beta(). Commands: RUN_NEW_SIZES.md
+    modal run --detach modal_app.py --stage full \
+        --fractions 1.0,0.5,0.05,0.01 --seeds 0
     modal run modal_app.py --stage full --method spot --fraction 0.25 --seed 0   # rerun
     modal run modal_app.py --stage full --method spot --fraction 0.1 --seed 1 \
         --vae_source official                            # labelled ablation
@@ -101,6 +105,30 @@ out_volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 app = modal.App(APP_NAME)
 
 
+def stbr_beta(fraction: float) -> float:
+    """β for StBR on this dataset fraction.
+
+    Authors' main.py default is 0.001, and configs/offline/hopper-medium.yml
+    does not set beta. That is the value the published 25% and 10% runs used.
+    The paper (App. C.3, Table 5) sets β=0.003 for dataset-size below 10% and
+    β=0.001 for the rest. 10% is not below 10%.
+    """
+    if round(float(fraction), 4) < 0.10:
+        return 0.003
+    return 0.001
+
+
+def stbr_beta_extra(fraction: float) -> str:
+    """CLI suffix for launch.py. Empty when the authors' default β applies.
+
+    `--extra_args` is argparse.REMAINDER and must be the last launch.py flag.
+    """
+    beta = stbr_beta(fraction)
+    if beta == 0.001:
+        return ""
+    return f" --extra_args --beta {beta}"
+
+
 def do_run_training(method: str, fraction: float, seed: int,
                     max_timesteps: int = 0, vae_iters: int = 100_000,
                     hw_tag: str = "", vae_source: str = "subset") -> dict:
@@ -169,9 +197,11 @@ def do_run_training(method: str, fraction: float, seed: int,
     maxts = f" --max_timesteps {int(max_timesteps)}" if max_timesteps else ""
     rc, log_name = 0, "train.log"
     if method == "stbr":
+        # --extra_args must stay last (launch.py uses argparse.REMAINDER).
         cmd = (f"{PY} /root/code/launch.py --repo {repo_dir} --entry main.py "
                f"--config configs/offline/hopper-medium.yml --method stbr "
-               f"--fraction {fraction} --seed {seed}{maxts} --out {out_dir}")
+               f"--fraction {fraction} --seed {seed}{maxts} --out {out_dir}"
+               f"{stbr_beta_extra(fraction)}")
         rc = sh(cmd, log_name)
     elif method == "spot":
         # SPOT needs a VAE. PRIMARY (subset): train train_vae.py on the SAME
@@ -251,6 +281,9 @@ def do_run_training(method: str, fraction: float, seed: int,
         "d4rl_commit": D4RL_COMMIT,
         "max_timesteps": int(max_timesteps) if max_timesteps else 1_000_000,
         "vae_iters": int(vae_iters),
+        # Recorded for the run log. SPOT has no StBR β. Training still uses
+        # the authors' argparse default unless stbr_beta_extra appended --beta.
+        "stbr_beta": stbr_beta(fraction) if method == "stbr" else None,
     }
     with open(os.path.join(out_dir, "results.json"), "w") as fh:
         json.dump(result, fh, indent=2)

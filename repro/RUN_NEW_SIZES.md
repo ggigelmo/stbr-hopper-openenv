@@ -1,0 +1,169 @@
+# Table 5 sizes still to run: 100%, 50%, 5%, 1%
+
+Run these yourself. This session did not call Modal and did not start a GPU job.
+Auth is `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or `modal token set`.
+No token values belong in this file or in the command line.
+
+Run from this `repro/` directory so Modal uploads this folder's `modal_app.py`
+(the β flag lives there). The remote function still downloads `launch.py` and
+`subset_loader.py` from
+`https://huggingface.co/datasets/ggigelmo1/hopper-medium-v2-subsets/resolve/main/code/`.
+Those two files are unchanged from that dataset, and they already accept any
+fraction below 1.
+
+Paper: arXiv:2610.38238 v2 (2026-11-06), HTML at
+https://arxiv.org/html/2610.38238 , Appendix C.3, "Dataset-size ablation".
+Six dataset sizes: 100, 50, 25, 10, 5, 1 percent. 25% and 10% are the finished
+study. These commands are the other four.
+
+## Commands
+
+Seed-0 wave first (8 runs: StBR and SPOT, four fractions, seed 0). `max_containers`
+on `run-training-t4` is 10, so this wave fits in one shot.
+
+```bash
+cd repro
+modal run --detach modal_app.py --stage full \
+  --fractions 1.0,0.5,0.05,0.01 --seeds 0
+```
+
+After those eight runs have logs, launch seeds 1–4 (32 runs). Leave
+`--vae_source` unset so SPOT keeps the primary protocol (VAE trained on the
+same subset). Do not pass `--max_timesteps`; the authors' default is 1e6 steps,
+and SPOT's VAE default stays 100_000 iterations.
+
+```bash
+cd repro
+modal run --detach modal_app.py --stage full \
+  --fractions 1.0,0.5,0.05,0.01 --seeds 1,2,3,4
+```
+
+A single rerun, same entrypoint the published file already had:
+
+```bash
+modal run --detach modal_app.py --stage full \
+  --method stbr --fraction 0.05 --seed 0
+```
+
+Artifacts land on the existing volume `stbr-repro-out`, same app name
+`stbr-repro`. Run ids look like `stbr_f0.05_s0_t4` and `spot_f1.0_s3_t4`
+(method, fraction, seed, hardware tag). They do not collide with the finished
+`f0.25` / `f0.1` ids. Fetch with:
+
+```bash
+modal volume get stbr-repro-out stbr_f0.05_s0_t4 ./stbr_f0.05_s0_t4
+```
+
+## What each fraction does
+
+Seeds are 0, 1, 2, 3, 4. `launch.py` sets the subset seed equal to the run
+seed. `subset_loader.py` segments raw `hopper-medium-v2` at `terminal|timeout`
+(2186 trajectories, 1,000,000 raw rows, 999,998 qlearning rows) and draws
+`n_sub = max(1, int(round(fraction * n_trajs)))` with
+`np.random.RandomState(seed).permutation`. Both methods see that subset.
+SPOT's VAE is trained on it (`vae_source` default `subset`).
+
+| fraction | n_sub | transitions in the loader recipe (seeds 0–4) | what training uses |
+| --- | --- | --- | --- |
+| 1.0 | 2186 | 999905 for every seed | full qlearning dataset, 999998 rows. `launch.py` patches only when `fraction < 1.0`, so the 1.0 recipe is not applied |
+| 0.5 | 1093 | 500707, 495298, 499294, 499239, 506504 | that recipe |
+| 0.05 | 109 | 50604, 50484, 49721, 48850, 48372 | that recipe. StBR also gets `--beta 0.003` |
+| 0.01 | 22 | 9784, 10271, 9459, 9484, 9068 | that recipe. StBR also gets `--beta 0.003` |
+
+`round(0.5 * 2186)` is 1093 (`0.5 * 2186` is 1093.0).
+`round(0.05 * 2186)` is 109 (`0.05 * 2186` is 109.30000000000001).
+`round(0.01 * 2186)` is 22 (`0.01 * 2186` is 21.86).
+`round(1.0 * 2186)` is 2186.
+
+Recipes are in `subsets/`, written by `make_subset_recipes.py` calling
+`subset_loader.patched_qlearning_dataset` (the loader's own `json.dump`, no
+extra keys). Regenerate with the canonical file from d4rl commit `4aff6f8`:
+
+```bash
+python make_subset_recipes.py \
+  --h5 hopper_medium-v2.hdf5 \
+  --out subsets \
+  --check-dir /path/to/published/subsets
+```
+
+URL: `http://rail.eecs.berkeley.edu/datasets/offline_rl/gym_mujoco_v2/hopper_medium-v2.hdf5`
+The file used for the check below was 152,756,557 bytes, sha256
+`5bdf1bc4a713c82941de44633df669b36c89850b652a25985166796d25cf71a0`
+(HTTP last-modified Fri, 02 Jul 2021 18:57:16 GMT).
+
+### 100% training mask
+
+The raw file's last `terminal|timeout` is index 999905. 94 raw rows follow it
+(999906 through 999999) and are outside every trajectory. `qlearning_dataset`
+drops raw index 999999 and the one timeout, leaving 999,998 rows, of which 93
+are that tail. The loader's fraction-1.0 mask has 999,905 rows. The five
+`subset_f1.0_seed*.json` files are identical apart from `subset_seed`.
+
+Runtime for `--fractions 1.0` follows the existing `if a.fraction < 1.0` branch
+in `launch.py`: both StBR and SPOT (policy and VAE) see the unpatched
+qlearning dataset. A 100% log has no `[subset]` line, and `Dataset size:`
+should be 999998. For 0.5, 0.05, and 0.01 the log's `Dataset size:` should
+match the table above, and both methods' `subset_recipe/` JSON should match
+the committed file for that fraction and seed.
+
+Table 5's 100% cells (StBR 100.9±1.0, SPOT 86.0±8.7) are the same numbers as
+Table 1 hopper-medium for those two methods, which is the full-data result.
+
+### StBR β
+
+Authors' `main.py` at `c47ebe2` defaults `--beta` to 0.001.
+`configs/offline/hopper-medium.yml` does not set beta. The published 25% and
+10% runs used that default. The paper says: "we used β=0.003 for dataset-size
+below 10% and β=0.001 for the rest." `stbr_beta()` therefore appends
+`--extra_args --beta 0.003` only when `round(fraction, 4) < 0.10` (the 5% and
+1% StBR runs). 100%, 50%, 25%, and 10% stay at 0.001, with no extra flag.
+SPOT's command is unchanged. `results.json` records `stbr_beta` (null for SPOT).
+
+## Cost
+
+From `RESULTS.md` on the dataset repo, list-rate, per-second billing, image
+builds unbilled:
+
+- seed-0 wave ≈ $5 for 4 runs → about $1.25 per run
+- seeds 1–4 wave ≈ $15.6 for 16 runs → about $0.975 per run
+
+This plan is 8 runs, then 32. Scaled the same way: about $10, then about $31,
+about $41 together. That matches the "about $1 per run" reading of those waves
+(40 × $1 = $40). The policy is 1M steps and the VAE is 100k iterations at
+every fraction, so this estimate does not grow with the subset. It is not a
+new bill.
+
+## Budget guard (`monitor.py`)
+
+The guard is the phase-2 loop already in `monitor.py`. It is unchanged.
+
+- Rates in the file: T4 `$0.59/h`, CPU `$0.047` per physical core per hour
+  (it prices 4 vCPU as 2 cores), memory `$0.008/GiB/h`.
+- It assumes 10 concurrent T4s (`CONCURRENCY`), 2 CPU containers (`N_CPU`),
+  and 4 GiB, plus `PRIOR = 0.75`.
+- Upper bound per hour = `10*0.59 + 2*2*0.047 + 4*0.008` = `$6.12`.
+- Every 900 seconds, if `PRIOR + elapsed_hours * 6.12 > 60` (`BUDGET_STOP`),
+  it runs `modal app list`, keeps lines whose first token starts with `ap-`
+  from `grep stbr-rep`, and calls `modal app stop` on each.
+- `$60` is about 9.68 hours after the monitor process starts
+  (`(60 - 0.75) / 6.12`).
+
+`RESULTS.md` describes the earlier campaign as "warn $60 / hard stop $80".
+The code that is in this folder has a single stop at `$60`. There is no
+separate warn threshold in `monitor.py`.
+
+Phase 1 of that same file is not the launcher for this wave. `WAVE1_LAUNCH_ISO`
+is `2026-12-02T20:25:00Z`, and the health check reads
+`/workspace/full_seed0.log`. On the healthy path it runs:
+
+```bash
+modal run --detach modal_app.py --stage full --seeds 1,2,3,4
+```
+
+That command omits `--fractions`, so the entrypoint default `0.25,0.1` would
+run again. Launch seeds 1–4 with the command in this file. Do not send this
+wave's client log to `/workspace/full_seed0.log` while `monitor.py` is running.
+
+Starting `python monitor.py` still arms the `$60` stop. With that old
+timestamp, phase 1's wait collapses to `max(60, 3600 - age)` = 60 seconds,
+then the missing log skips the auto-launch, then the 15-minute guard runs.
