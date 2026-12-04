@@ -1,0 +1,29 @@
+name: docker-publish
+on:
+  push:
+    branches: [main]
+    paths: ['env/**', '.github/workflows/docker-publish.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: env
+          push: true
+          tags: ghcr.io/ggigelmo/stbr-hopper-openenv:latest
+      - name: attempt to set package visibility to public
+        run: |
+          RESP=$(curl -s -X PATCH -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/user/packages/container/stbr-hopper-openenv/visibility -d '{"visibility":"public"}') || true
+          echo "$RESP" || true
+          echo "If the package is still private, change it here: https://github.com/users/ggigelmo/packages/container/stbr-hopper-openenv/settings"
