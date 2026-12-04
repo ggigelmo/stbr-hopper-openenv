@@ -29,6 +29,7 @@ import json
 import threading
 import time
 import traceback
+import numpy as np
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -150,7 +151,6 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get('action')
                 if action is None or len(action) != 3:
                     return self._send(400, {'error': 'action must be a list of 3 floats'})
-                import numpy as np
                 a = np.clip(np.array(action, dtype=np.float64), -1.0, 1.0)
                 obs, reward, done, _ = S['env'].step(a)
                 S['ep_ret'] += float(reward)
