@@ -17,6 +17,7 @@
 # - imageio-ffmpeg provides the MP4 backend for Step-3 rendering; gymnasium+mujoco
 #   (modern API) are used ONLY by Step-3 rendering, never by the training stack.
 FROM ubuntu:22.04
+# stbr env first in PATH (fix)
 ENV DEBIAN_FRONTEND=noninteractive
 
 # apt-get update FIRST (fixes the earlier failure: stale lists -> 404)
@@ -36,7 +37,7 @@ ENV D4RL_SUPPRESS_IMPORT_ERROR=1
 # Miniconda with `defaults` channel (still hosts python=3.8.5 as in conda_env.yml)
 RUN wget -q https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O /tmp/miniconda.sh && \
     bash /tmp/miniconda.sh -b -p /opt/conda
-ENV PATH=/opt/conda/bin:/opt/conda/envs/stbr/bin:$PATH
+ENV PATH=/opt/conda/envs/stbr/bin:/opt/conda/bin:$PATH
 # newer conda requires accepting Anaconda's ToS for the defaults channel
 RUN /opt/conda/bin/conda tos accept --override-channels \
       --channel https://repo.anaconda.com/pkgs/main --channel https://repo.anaconda.com/pkgs/r || true
@@ -58,7 +59,7 @@ RUN /opt/conda/envs/stbr/bin/pip install --no-deps \
     "git+https://github.com/rail-berkeley/d4rl.git@4aff6f8c46f62f9a57f79caa9287efefa45b6688"
 # precompile mujoco-py at build time (catches build issues early)
 RUN /opt/conda/envs/stbr/bin/python -c "import mujoco_py; print('mujoco-py OK', mujoco_py.__version__)"
-CMD ["/opt/conda/envs/stbr/bin/python", "/app/server.py", "--port", "8000"]
+CMD ["/bin/bash"]
 
 WORKDIR /app
 COPY server.py /app/server.py
