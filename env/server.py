@@ -1,54 +1,74 @@
 """OpenEnv-style HTTP server for the StBR hopper environments.
 
-Stack: python 3.8.5, gym 0.18.3, mujoco-py 2.1.2.14, MuJoCo 2.1.0, d4rl @ 4aff6f8
-(with the explicit `import d4rl.gym_mujoco` registration fix). Stdlib HTTP only —
-no new dependencies beyond the training stack.
+Startup contract: the HTTP server binds 0.0.0.0:8000 IMMEDIATELY using only the
+standard library, and reports its own state on /health:
+  - {"status": "ok"}       once gym/d4rl/MuJoCo have been imported (background thread)
+  - {"status": "loading"}  before that
+  - {"status": "error", "traceback": "..."} if the imports failed
+gym, d4rl and mujoco-py are imported lazily inside that thread, so a broken stack
+never stops the server from answering /health with the exact traceback.
 
-API
----
-GET  /health -> {"status": "healthy", "task": str|null, "seed": int|null}
-POST /reset  {"task": "hopper-medium-v2-subset25" | "hopper-medium-v2-subset10",
-              "seed": int (subset recipe seed, default 0)}
-             -> {"observation": [11 floats, normalized],
-                 "info": {"fraction", "subset_seed", "n_trajs_selected",
-                          "n_transitions_subset", "recipe_match", "mean", "std"}}
-POST /step   {"action": [a0, a1, a2]}   (clipped to [-1, 1])
-             -> {"observation": [11 floats], "reward": float, "done": bool,
-                 "score": float|null (D4RL normalized score x100 at episode end),
-                 "episode_return": float|null, "steps": int}
+API (available once status == 'ok'):
+GET  /health  -> {"status": ...}  (see above)
+POST /reset   {"task": "hopper-medium-v2-subset25" | "hopper-medium-v2-subset10",
+               "seed": int (subset recipe seed, default 0)}
+              -> {"observation": [11 floats, normalized],
+                  "info": {"fraction", "subset_seed", "n_trajs_selected",
+                           "n_transitions_subset", "recipe_match", "mean", "std"}}
+POST /step    {"action": [a0, a1, a2]}  (clipped to [-1, 1])
+              -> {"observation": [...], "reward": float, "done": bool,
+                  "score": float|null (D4RL normalized score x100 at episode end),
+                  "episode_return": float|null, "steps": int}
 
 Observations are normalized with the subset's mean/std — exactly what the StBR and
-SPOT training code saw. /reset returns the mean and std in `info` for agents that
-want raw observations. A finished episode must be followed by /reset.
-
-Tasks map to our saved subset recipes (trajectories segmented at terminal|timeout,
-np.random.RandomState(seed).permutation); the server rebuilds the subset with
-subset_loader (the same deterministic code path as training) and verifies it
-against the saved recipe JSON from the dataset repo.
+SPOT training code saw. Tasks map to our saved subset recipes and are verified
+against the recipe JSON from the dataset repo.
 """
 import argparse
 import json
 import threading
+import time
+import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-import gym
-import d4rl
-import d4rl.gym_mujoco  # noqa: F401  (registers the hopper-*-v2 envs)
-import numpy as np
-import subset_loader
 
 TASKS = {'hopper-medium-v2-subset25': 0.25, 'hopper-medium-v2-subset10': 0.10}
 RECIPE_BASE = ('https://huggingface.co/datasets/ggigelmo1/hopper-medium-v2-subsets'
                '/resolve/main/subsets')
 
 _lock = threading.Lock()
-S = {'env': None, 'mean': None, 'std': None, 'task': None, 'seed': None,
-     'ep_ret': 0.0, 'steps': 0, 'ep_idx': 0, 'last_done': False,
-     'info': {}, 'recipe_match': None}
+S = {'status': 'loading', 'traceback': None, 'gym': None, 'd4rl': None,
+     'subset_loader': None, 'env': None, 'mean': None, 'std': None,
+     'task': None, 'seed': None, 'ep_ret': 0.0, 'steps': 0, 'ep_idx': 0,
+     'last_done': False, 'info': {}, 'recipe_match': None}
+
+
+def _load():
+    t0 = time.time()
+    try:
+        import gym
+        import d4rl
+        import d4rl.gym_mujoco  # noqa: F401  (registers the hopper-*-v2 envs)
+        import subset_loader
+        S['gym'] = gym
+        S['d4rl'] = d4rl
+        S['subset_loader'] = subset_loader
+        S['status'] = 'ok'
+        print(f'[server] lazy imports done in {time.time() - t0:.1f}s: '
+              f'gym {gym.__version__}, d4rl ready', flush=True)
+    except Exception:
+        S['status'] = 'error'
+        S['traceback'] = traceback.format_exc()
+        print('[server] IMPORT FAILED:\n' + S['traceback'], flush=True)
+
+
+threading.Thread(target=_load, daemon=True).start()
 
 
 def build(task, seed):
+    gym = S['gym']
+    d4rl = S['d4rl']
+    subset_loader = S['subset_loader']
     frac = TASKS[task]
     env = gym.make('hopper-medium-v2')
     env.seed(seed + 100)  # authors' eval convention
@@ -79,19 +99,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, fmt, *args):  # quiet: one line per request is enough
+    def log_message(self, fmt, *args):
         pass
 
     def do_GET(self):
         if self.path == '/health':
-            self._send(200, {'status': 'healthy', 'task': S['task'], 'seed': S['seed']})
-        else:
-            self._send(404, {'error': 'not found'})
+            return self._send(200, {'status': S['status'],
+                                    'traceback': S['traceback']})
+        return self._send(404, {'error': 'not found'})
 
     def do_POST(self):
         n = int(self.headers.get('Content-Length', 0) or 0)
         body = json.loads(self.rfile.read(n) or b'{}')
         with _lock:
+            if S['status'] == 'loading':
+                return self._send(503, {'error': 'environment still loading, retry /health'})
+            if S['status'] == 'error':
+                return self._send(503, {'error': 'imports failed; see /health',
+                                        'traceback': S['traceback']})
             if self.path == '/reset':
                 task = body.get('task')
                 seed = int(body.get('seed', 0))
@@ -112,10 +137,11 @@ class Handler(BaseHTTPRequestHandler):
                         'mean': [round(float(x), 6) for x in S['mean']],
                         'std': [round(float(x), 6) for x in S['std']]}
                 key = (round(float(TASKS[task]), 4), int(seed))
-                if key in subset_loader._CACHE:
-                    info['n_trajs_selected'] = subset_loader._CACHE[key][2]['n_trajs_selected']
-                    info['n_transitions_subset'] = subset_loader._CACHE[key][2]['n_transitions_subset']
-                return self._send(200, {'observation': [float(x) for x in obs_n], 'info': info})
+                if key in S['subset_loader']._CACHE:
+                    info['n_trajs_selected'] = S['subset_loader']._CACHE[key][2]['n_trajs_selected']
+                    info['n_transitions_subset'] = S['subset_loader']._CACHE[key][2]['n_transitions_subset']
+                return self._send(200, {'observation': [float(x) for x in obs_n],
+                                        'info': info})
             if self.path == '/step':
                 if S['env'] is None:
                     return self._send(409, {'error': 'call /reset first'})
@@ -124,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get('action')
                 if action is None or len(action) != 3:
                     return self._send(400, {'error': 'action must be a list of 3 floats'})
+                import numpy as np
                 a = np.clip(np.array(action, dtype=np.float64), -1.0, 1.0)
                 obs, reward, done, _ = S['env'].step(a)
                 S['ep_ret'] += float(reward)
@@ -136,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
                     'reward': float(reward), 'done': bool(done), 'score': score,
                     'episode_return': round(S['ep_ret'], 1) if done else None,
                     'steps': S['steps']})
-            self._send(404, {'error': 'not found'})
+            return self._send(404, {'error': 'not found'})
 
 
 def main():
@@ -144,7 +171,8 @@ def main():
     ap.add_argument('--port', type=int, default=8000)
     a = ap.parse_args()
     server = ThreadingHTTPServer(('0.0.0.0', a.port), Handler)
-    print(f'OpenEnv hopper server listening on port {a.port}', flush=True)
+    print(f'OpenEnv hopper server listening on 0.0.0.0:{a.port} '
+          f'(status: {S["status"]})', flush=True)
     server.serve_forever()
 
 
