@@ -12,12 +12,12 @@ Usage (from any machine with the Modal token as env vars
 Training runs are the deployed app `t5-sizes`: `modal deploy`, then
 `spawn_deployed.py`, which spawns `run-training-t4` and does not need the
 client to stay connected. StBR below 10% passes --beta 0.003; see stbr_beta().
-Commands and the fraction table: RUN_NEW_SIZES.md.
+Commands and the fraction table: RUN_ALL_SIZES.md.
 
     modal deploy modal_app.py
     mkdir -p /workspace/stbr-sizes-logs
-    python spawn_deployed.py 1.0,0.5,0.05,0.01 0          # seed 0, both methods
-    python spawn_deployed.py 1.0,0.5,0.05,0.01 1,2,3,4    # seeds 1-4
+    python spawn_deployed.py 1.0,0.5,0.25,0.1,0.05,0.01 0          # seed 0, both methods
+    python spawn_deployed.py 1.0,0.5,0.25,0.1,0.05,0.01 1,2,3,4    # seeds 1-4
 
 `spawn_deployed.py` takes comma-separated fractions, then comma-separated
 seeds. Each pair spawns StBR and SPOT at vae_source=subset, 1M steps, VAE
