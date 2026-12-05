@@ -4,12 +4,15 @@ Run these yourself. This session did not call Modal and did not start a GPU job.
 Auth is `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or `modal token set`.
 No token values belong in this file or in the command line.
 
-Run from this `repro/` directory so Modal uploads this folder's `modal_app.py`
-(the β flag lives there). The remote function still downloads `launch.py` and
-`subset_loader.py` from
+Run from this `repro/` directory. Training is one deployed app, `t5-sizes`:
+`modal deploy modal_app.py`, then `spawn_deployed.py`, which spawns
+`run-training-t4` for each (method, fraction, seed). The spawn returns as soon
+as the call is registered, so the client does not have to stay up for the
+1M-step job. The remote function downloads `launch.py` and `subset_loader.py`
+from
 `https://huggingface.co/datasets/ggigelmo1/hopper-medium-v2-subsets/resolve/main/code/`.
-Those two files are unchanged from that dataset, and they already accept any
-fraction below 1.
+Those two files match this folder and accept any fraction below 1. The β flag
+is in this folder's `modal_app.py`, which `modal deploy` uploads.
 
 Paper: arXiv:2610.38238 v2 (2026-11-06), HTML at
 https://arxiv.org/html/2610.38238 , Appendix C.3, "Dataset-size ablation".
@@ -18,35 +21,33 @@ study. These commands are the other four.
 
 ## Commands
 
-Seed-0 wave first (8 runs: StBR and SPOT, four fractions, seed 0). `max_containers`
-on `run-training-t4` is 10, so this wave fits in one shot.
+Deploy once, then spawn. Seed 0 first (8 runs: StBR and SPOT, four fractions).
+`max_containers` on `run-training-t4` is 10, so this wave fits in one shot.
+`spawn_deployed.py` always passes `vae_source=subset`, `max_timesteps=0`
+(authors' 1M-step default), and `vae_iters=100000`. The directory in the
+script's output path has to exist before the spawn.
 
 ```bash
 cd repro
-modal run --detach modal_app.py --stage full \
-  --fractions 1.0,0.5,0.05,0.01 --seeds 0
+modal deploy modal_app.py
+mkdir -p /workspace/stbr-sizes-logs
+python spawn_deployed.py 1.0,0.5,0.05,0.01 0
 ```
 
-After those eight runs have logs, launch seeds 1–4 (32 runs). Leave
-`--vae_source` unset so SPOT keeps the primary protocol (VAE trained on the
-same subset). Do not pass `--max_timesteps`; the authors' default is 1e6 steps,
-and SPOT's VAE default stays 100_000 iterations.
+After those eight runs have logs, spawn seeds 1–4 (32 runs):
 
 ```bash
-cd repro
-modal run --detach modal_app.py --stage full \
-  --fractions 1.0,0.5,0.05,0.01 --seeds 1,2,3,4
+python spawn_deployed.py 1.0,0.5,0.05,0.01 1,2,3,4
 ```
 
-A single rerun, same entrypoint the published file already had:
+Call ids are printed and written to
+`/workspace/stbr-sizes-logs/calls_0.json` and `calls_1234.json` (commas in the
+seed list are removed from the filename). A single pair is the same script
+with one fraction and one seed, for example
+`python spawn_deployed.py 0.05 0`.
 
-```bash
-modal run --detach modal_app.py --stage full \
-  --method stbr --fraction 0.05 --seed 0
-```
-
-Artifacts land on the existing volume `stbr-repro-out`, same app name
-`stbr-repro`. Run ids look like `stbr_f0.05_s0_t4` and `spot_f1.0_s3_t4`
+Artifacts land on volume `stbr-repro-out`. The deployed app name is
+`t5-sizes`. Run ids look like `stbr_f0.05_s0_t4` and `spot_f1.0_s3_t4`
 (method, fraction, seed, hardware tag). They do not collide with the finished
 `f0.25` / `f0.1` ids. Fetch with:
 
@@ -119,6 +120,28 @@ below 10% and β=0.001 for the rest." `stbr_beta()` therefore appends
 1% StBR runs). 100%, 50%, 25%, and 10% stay at 0.001, with no extra flag.
 SPOT's command is unchanged. `results.json` records `stbr_beta` (null for SPOT).
 
+## Rollout videos
+
+Function `render-from-volume-t4` on app `t5-sizes` (`render_from_volume` in
+`modal_app.py`, body in `render_from_volume.py`) reads the final checkpoint
+with `policy.load(..., 1000000)` from `/out/<model_dir>` on volume
+`stbr-repro-out`. It writes only under `/out/videos_v5/`: one MP4 per spec
+(`<out_name>.mp4`), `rollout_metrics_v5.json`, and
+`render_from_volume_log.txt`. Run directories are left as they are.
+
+Spawn it on the deployed app with a JSON list. Each object has `out_name`,
+`run_id`, `model_dir` (path under `/out/` to the checkpoint directory),
+`fraction`, `seed`, and `kind` (`stbr` or `spot`). `gl` defaults to `egl`.
+
+The clip is 10 s of simulated time, at most 3 episodes and 2000 steps, from a
+fresh env seeded with `seed + 100`. The metrics block is 10 episodes on that
+same seed: D4RL normalized score, length, forward distance, speed, and
+`fell` when the episode ends before 1000 steps. Observations are normalized
+with the mean and std of the loader subset for that fraction and seed.
+Fraction 1.0 goes through that loader mask (999,905 transitions) for this
+normalization. Training at fraction 1.0 does not: it uses the unpatched
+qlearning dataset (999,998 rows).
+
 ## Cost
 
 From `RESULTS.md` on the dataset repo, list-rate, per-second billing, image
@@ -130,8 +153,8 @@ builds unbilled:
 This plan is 8 runs, then 32. Scaled the same way: about $10, then about $31,
 about $41 together. That matches the "about $1 per run" reading of those waves
 (40 × $1 = $40). The policy is 1M steps and the VAE is 100k iterations at
-every fraction, so this estimate does not grow with the subset. It is not a
-new bill.
+every fraction, so this estimate does not grow with the subset. It is a
+list-rate estimate, not an invoice.
 
 ## Budget guard (`monitor.py`)
 
@@ -144,7 +167,8 @@ The guard is the phase-2 loop already in `monitor.py`. It is unchanged.
 - Upper bound per hour = `10*0.59 + 2*2*0.047 + 4*0.008` = `$6.12`.
 - Every 900 seconds, if `PRIOR + elapsed_hours * 6.12 > 60` (`BUDGET_STOP`),
   it runs `modal app list`, keeps lines whose first token starts with `ap-`
-  from `grep stbr-rep`, and calls `modal app stop` on each.
+  from `grep stbr-rep`, and calls `modal app stop` on each. App `t5-sizes`
+  does not match `stbr-rep`, so that stop does not select these runs.
 - `$60` is about 9.68 hours after the monitor process starts
   (`(60 - 0.75) / 6.12`).
 

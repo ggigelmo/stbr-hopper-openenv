@@ -2,22 +2,41 @@
 modal_app.py — Modal orchestration for the StBR reproduction (arXiv:2610.38238).
 
 Reproduces StBR vs SPOT on D4RL hopper-medium-v2 trajectory-level subsets
-(25% / 10%, 5 seeds), running the AUTHORS' training scripts UNMODIFIED
+(Table 5: 100%, 50%, 25%, 10%, 5%, 1%; seeds 0-4), running the AUTHORS'
+training scripts UNMODIFIED
 (StBR main.py, SPOT train_vae.py + main.py) via launch.py, whose only
 intervention is monkey-patching d4rl.qlearning_dataset to serve the subset.
 
 Usage (from any machine with the Modal token as env vars
-       MODAL_TOKEN_ID / MODAL_TOKEN_SECRET, or `modal token set`):
-    modal run modal_app.py --stage smoke                 # Step 1 gate
-    modal run modal_app.py --stage full --seeds 0        # seed-0 wave (4 runs)
-    modal run modal_app.py --stage full --seeds 1,2,3,4  # remaining seeds (16 runs)
-    # Table 5 sizes not in the 25%/10% study (100%, 50%, 5%, 1%). StBR below
-    # 10% also passes --beta 0.003; see stbr_beta(). Commands: RUN_NEW_SIZES.md
-    modal run --detach modal_app.py --stage full \
-        --fractions 1.0,0.5,0.05,0.01 --seeds 0
-    modal run modal_app.py --stage full --method spot --fraction 0.25 --seed 0   # rerun
+       MODAL_TOKEN_ID / MODAL_TOKEN_SECRET, or `modal token set`).
+Training runs are the deployed app `t5-sizes`: `modal deploy`, then
+`spawn_deployed.py`, which spawns `run-training-t4` and does not need the
+client to stay connected. StBR below 10% passes --beta 0.003; see stbr_beta().
+Commands and the fraction table: RUN_NEW_SIZES.md.
+
+    modal deploy modal_app.py
+    mkdir -p /workspace/stbr-sizes-logs
+    python spawn_deployed.py 1.0,0.5,0.05,0.01 0          # seed 0, both methods
+    python spawn_deployed.py 1.0,0.5,0.05,0.01 1,2,3,4    # seeds 1-4
+
+`spawn_deployed.py` takes comma-separated fractions, then comma-separated
+seeds. Each pair spawns StBR and SPOT at vae_source=subset, 1M steps, VAE
+100k iters. Call ids go to /workspace/stbr-sizes-logs/calls_<seeds>.json.
+
+Final checkpoints on the volume (step 1000000 under /out/<run_id>/runs/) are
+rendered by function render-from-volume-t4. Specs are a JSON list of
+{out_name, run_id, model_dir, fraction, seed, kind}. model_dir is the path
+under /out/. The function writes MP4s and rollout_metrics_v5.json to
+/out/videos_v5/ and does not modify run directories. Replay uses the loader
+subset mean/std for that fraction and seed (fraction 1.0 included), 10
+episodes, env.seed(seed+100), and a 10 s clip.
+
+The local entrypoint remains for a smoke or one combo:
+
+    modal run modal_app.py --stage smoke
+    modal run modal_app.py --stage full --method spot --fraction 0.25 --seed 0
     modal run modal_app.py --stage full --method spot --fraction 0.1 --seed 1 \
-        --vae_source official                            # labelled ablation
+        --vae_source official
 Artifacts are written to a Modal Volume (stbr-repro-out) as
   /out/<run_id>/{train.log,results.json,subset_recipe/,runs/}
 and fetched with:  modal volume get stbr-repro-out <remote> <local>
@@ -46,7 +65,7 @@ Design notes:
 """
 import modal
 
-APP_NAME = "stbr-repro"
+APP_NAME = "t5-sizes"
 VOL_NAME = "stbr-repro-out"
 STBR_COMMIT = "c47ebe2bf1c4bc801a225c8b86ae00917e7e706a"
 SPOT_COMMIT = "4be91cce407e93a8631043328f868b1b7abb86ba"
@@ -347,6 +366,39 @@ def render_videos(policy_repo: str, specs_json: str, gl: str = "egl") -> dict:
               "manifest": manifest}
     print(json.dumps(result))
     return result
+
+
+# v5: render + replay metrics for final checkpoints read straight from the volume
+# (runs whose checkpoints were never uploaded to the policies repo).
+RENDER_VOL_IMAGE = (APP_IMAGE
+    .add_local_file(__import__("os").path.join(__import__("os").path.dirname(__file__), "render_from_volume.py"), "/root/code/render_from_volume.py")
+    .add_local_file(__import__("os").path.join(__import__("os").path.dirname(__file__), "subset_loader.py"), "/root/code/subset_loader.py"))
+
+
+@app.function(image=RENDER_VOL_IMAGE, gpu="T4", cpu=4, timeout=3600,
+              volumes={"/out": out_volume}, max_containers=4, name="render-from-volume-t4")
+def render_from_volume(specs_json: str, gl: str = "egl") -> dict:
+    """MP4 + 10-episode metrics for final checkpoints under /out/<run_id>/runs/.
+    Writes only to /out/videos_v5/ (never modifies run directories)."""
+    import json, os, subprocess, time
+    t0 = time.time()
+    os.makedirs("/root/repos", exist_ok=True)
+    for name, url, commit in (("StBR", "https://github.com/DarrenJum/StBR", STBR_COMMIT),
+                              ("SPOT", "https://github.com/thuml/SPOT", SPOT_COMMIT)):
+        d = f"/root/repos/{name}"
+        if not os.path.isdir(d):
+            subprocess.run(["git", "clone", "-q", url, d], check=True)
+        subprocess.run(["git", "-C", d, "checkout", "-q", commit], check=True)
+    out_volume.reload()
+    p = subprocess.run([PY, "/root/code/render_from_volume.py", "--specs-json", specs_json, "--gl", gl],
+                       cwd="/root/code", capture_output=True, text=True)
+    os.makedirs("/out/videos_v5", exist_ok=True)
+    open("/out/videos_v5/render_from_volume_log.txt", "w").write(p.stdout + "\n--stderr--\n" + p.stderr[-20000:])
+    m = "/out/videos_v5/rollout_metrics_v5.json"
+    metrics = json.load(open(m)) if os.path.exists(m) else None
+    out_volume.commit()
+    return {"rc": p.returncode, "wall_sec": round(time.time() - t0, 1), "metrics": metrics,
+            "tail": p.stdout[-3000:] + p.stderr[-3000:]}
 
 
 @app.local_entrypoint()
